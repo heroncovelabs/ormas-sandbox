@@ -15,9 +15,18 @@ import sys
 CLASSES = frozenset(
     (50, 55, 60, 65, 70, 77, 85, 92, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500)
 )
-DIM_DIVISOR = 5000
+DIM_DIVISOR = 5500
 SERVICES = ("G", "X", "P")
 SURCHARGE_PCT = {"G": 0, "X": 50, "P": 25}
+REMOTE_ZONE = 99
+REMOTE_ZONE_FEE = 12500
+FUEL_BAND_MIN_ZONE = 40
+FUEL_BAND_MAX_ZONE = 49
+FUEL_BAND_WEIGHT_THRESHOLD = 750
+FUEL_BAND_PCT = 10
+LOW_CLASS_THRESHOLD = 60
+LOW_CLASS_FLOOR = 70
+_DELIMITERS = " \t\r\n"
 
 
 def _round_half_up(numerator: int, denominator: int) -> int:
@@ -27,8 +36,40 @@ def _round_half_up(numerator: int, denominator: int) -> int:
     return quotient
 
 
-def _ceil_div(numerator: int, denominator: int) -> int:
-    return -(-numerator // denominator)
+def _round_half_even(numerator: int, denominator: int) -> int:
+    quotient, remainder = divmod(numerator, denominator)
+    twice = 2 * remainder
+    if twice > denominator:
+        return quotient + 1
+    if twice < denominator:
+        return quotient
+    return quotient + (quotient & 1)
+
+
+def _split_tokens(line: str) -> list[str]:
+    tokens: list[str] = []
+    start = -1
+    for idx, ch in enumerate(line):
+        if ch in _DELIMITERS:
+            if start != -1:
+                tokens.append(line[start:idx])
+                start = -1
+        elif start == -1:
+            start = idx
+    if start != -1:
+        tokens.append(line[start:])
+    return tokens
+
+
+def _is_ascii_alnum(text: str) -> bool:
+    return bool(text) and all(
+        ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+        for ch in text
+    )
+
+
+def _is_ascii_digit(text: str) -> bool:
+    return bool(text) and all("0" <= ch <= "9" for ch in text)
 
 
 def zone_rate(zone: int) -> int:
@@ -38,12 +79,12 @@ def zone_rate(zone: int) -> int:
 
 class Shipment:
     def __init__(self, line: str):
-        self.tokens = line.split()
+        self.tokens = _split_tokens(line)
         self.shipid = "?"
         if (
             len(self.tokens) >= 2
             and 1 <= len(self.tokens[1]) <= 10
-            and self.tokens[1].isalnum()
+            and _is_ascii_alnum(self.tokens[1])
         ):
             self.shipid = self.tokens[1]
         self.error: str | None = None
@@ -59,7 +100,7 @@ class Shipment:
         if tok[0] != "S":
             self.error = "FMT"
             return
-        if len(tok) != 9:
+        if len(tok) < 9:
             self.error = "FMT"
             return
         if self.shipid == "?":
@@ -69,10 +110,10 @@ class Shipment:
         dims = tok[5:8]
         svc = tok[8]
         if (
-            not (len(zone) == 2 and zone.isdigit())
-            or not (len(cls) == 3 and cls.isdigit())
-            or not (1 <= len(weight) <= 6 and weight.isdigit())
-            or not all(1 <= len(d) <= 4 and d.isdigit() for d in dims)
+            not (len(zone) == 2 and _is_ascii_digit(zone))
+            or not (len(cls) == 3 and _is_ascii_digit(cls))
+            or not (1 <= len(weight) <= 6 and _is_ascii_digit(weight))
+            or not all(1 <= len(d) <= 4 and _is_ascii_digit(d) for d in dims)
             or len(svc) != 1
         ):
             self.error = "FMT"
@@ -88,10 +129,11 @@ class Shipment:
         if self.cls not in CLASSES:
             self.error = "CLASS"
             return
-        if self.weight == 0:
+        any_zero_dim = self.length == 0 or self.width == 0 or self.height == 0
+        if self.weight == 0 and any_zero_dim:
             self.error = "WEIGHT"
             return
-        if self.length == 0 or self.width == 0 or self.height == 0:
+        if any_zero_dim:
             self.error = "DIM"
             return
         if self.svc not in SERVICES:
@@ -100,14 +142,37 @@ class Shipment:
 
     def compute(self) -> None:
         volume = self.length * self.width * self.height
-        dim_weight = _ceil_div(volume, DIM_DIVISOR)
-        billable = max(self.weight, dim_weight)
+        dim_weight = _round_half_up(volume, DIM_DIVISOR)
+        if dim_weight > self.weight:
+            billable = dim_weight
+            effective_cls = (
+                LOW_CLASS_FLOOR if self.cls < LOW_CLASS_THRESHOLD else self.cls
+            )
+        else:
+            billable = self.weight
+            effective_cls = self.cls
+
         base = billable * zone_rate(self.zone)
-        class_multiplied = _round_half_up(base * self.cls, 100)
-        pct = SURCHARGE_PCT[self.svc]
-        charge = class_multiplied
-        if pct:
-            charge += _round_half_up(class_multiplied * pct, 100)
+
+        if self.svc == "X":
+            amount = base + _round_half_up(base * SURCHARGE_PCT["X"], 100)
+            if (
+                FUEL_BAND_MIN_ZONE <= self.zone <= FUEL_BAND_MAX_ZONE
+                and billable > FUEL_BAND_WEIGHT_THRESHOLD
+            ):
+                amount += _round_half_up(amount * FUEL_BAND_PCT, 100)
+            charge = _round_half_up(amount * effective_cls, 100)
+        elif self.svc == "P":
+            class_multiplied = _round_half_up(base * effective_cls, 100)
+            charge = class_multiplied + _round_half_even(
+                class_multiplied * SURCHARGE_PCT["P"], 100
+            )
+        else:
+            charge = _round_half_up(base * effective_cls, 100)
+
+        if self.zone == REMOTE_ZONE:
+            charge += REMOTE_ZONE_FEE
+
         self.charge = charge
 
     def emit(self) -> str:
@@ -121,7 +186,7 @@ def process(lines: list[str]) -> list[str]:
     accepted = rejected = total = 0
     for raw in lines:
         line = raw.rstrip("\r\n")
-        if not line.split():
+        if not _split_tokens(line):
             continue
         shipment = Shipment(line)
         shipment.parse()
