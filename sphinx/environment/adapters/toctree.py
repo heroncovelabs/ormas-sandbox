@@ -1,6 +1,6 @@
 """Toctree adapter for sphinx.environment."""
 
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, cast
 
 from docutils import nodes
 from docutils.nodes import Element, Node
@@ -13,6 +13,7 @@ from sphinx.util.nodes import clean_astext, process_only_nodes
 
 if TYPE_CHECKING:
     from sphinx.builders import Builder
+    from sphinx.domains.std import StandardDomain
     from sphinx.environment import BuildEnvironment
 
 
@@ -76,6 +77,18 @@ class TocTree:
         toctree_ancestors = self.get_toctree_ancestors(docname)
         included = Matcher(self.env.config.include_patterns)
         excluded = Matcher(self.env.config.exclude_patterns)
+        std = cast("Optional[StandardDomain]", self.env.domains.get('std'))
+
+        def _get_special_doc(ref: str) -> Optional[Tuple[str, str]]:
+            if std is None:
+                return None
+            label = std.labels.get(ref)
+            if label is not None and label[1] == '':
+                return label[0], str(label[2])
+            label = std.initial_data['labels'].get(ref)
+            if label is not None:
+                return label[0], str(label[2])
+            return None
 
         def _toctree_add_classes(node: Element, depth: int) -> None:
             """Add 'toctree-l%d' and 'current' classes to the toctree."""
@@ -133,6 +146,18 @@ class TocTree:
                             title = clean_astext(self.env.titles[ref])
                         reference = nodes.reference('', '', internal=True,
                                                     refuri=ref,
+                                                    anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    elif ref not in self.env.tocs and _get_special_doc(ref) is not None:
+                        target_doc, sectname = cast(Tuple[str, str], _get_special_doc(ref))
+                        if not title:
+                            title = sectname
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=target_doc,
                                                     anchorname='',
                                                     *[nodes.Text(title)])
                         para = addnodes.compact_paragraph('', '', reference)

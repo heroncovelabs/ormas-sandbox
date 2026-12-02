@@ -1,5 +1,5 @@
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from docutils import nodes
 from docutils.nodes import Element, Node
@@ -19,6 +19,7 @@ from sphinx.util.typing import OptionSpec
 
 if TYPE_CHECKING:
     from sphinx.application import Sphinx
+    from sphinx.domains.std import StandardDomain
 
 
 glob_re = re.compile(r'.*[*?\[].*')
@@ -122,6 +123,12 @@ class TocTree(SphinxDirective):
                     if excluded(self.env.doc2path(docname, False)):
                         message = __('toctree contains reference to excluded document %r')
                         subtype = 'excluded'
+                    elif self._is_special_docname(docname):
+                        toctree['entries'].append((title, docname))
+                        continue
+                    elif self._is_special_docname(ref):
+                        toctree['entries'].append((title, ref))
+                        continue
                     else:
                         message = __('toctree contains reference to nonexisting document %r')
                         subtype = 'not_readable'
@@ -145,6 +152,15 @@ class TocTree(SphinxDirective):
             toctree['includefiles'] = list(reversed(toctree['includefiles']))
 
         return ret
+
+    def _is_special_docname(self, docname: str) -> bool:
+        std = cast("Optional[StandardDomain]", self.env.domains.get('std'))
+        if std is None:
+            return False
+        if docname in std.initial_data['labels']:
+            return True
+        label = std.labels.get(docname)
+        return label is not None and label[1] == ''
 
 
 class Author(SphinxDirective):
