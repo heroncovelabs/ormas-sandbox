@@ -30,10 +30,14 @@ def _digits(token: str) -> bool:
 
 
 class Title:
-    def __init__(self, minutes: int) -> None:
+    def __init__(self, minutes: int, wear: int) -> None:
         self.minutes = minutes
         self.remaining = ALLOT  # live allotment
         self.sides = 0  # ledger: sides cut
+        self.batch_sides = 0  # sides cut since the last active remaster
+        self.wear = wear  # mid-run registrations inherit the batch's wear
+        self.tax = 0  # cumulative stamper tax, one per four-batch
+        self.courtesy_used = False
 
 
 class Engine:
@@ -48,7 +52,9 @@ class Engine:
         self.cut_since_remaster = 0
 
     def handle(self, line: str) -> str:
-        tokens = line.split()
+        # Only ASCII space separates tokens; tabs and other whitespace are
+        # significant characters in the legacy protocol.
+        tokens = [token for token in line.split(" ") if token]
         if not tokens:
             return ""
         if tokens[0] == "T":
@@ -87,7 +93,10 @@ class Engine:
             return f"N {title} MIN"
         if self._find(tokens[1]) is not None:
             return f"N {title} DUP"
-        self.titles[tokens[1]] = Title(int(minutes))
+        inherited_wear = max(
+            (t.wear for t in self.titles.values()), default=0
+        )
+        self.titles[tokens[1]] = Title(int(minutes), inherited_wear)
         self.registered += 1
         return f"OK {len(self.titles)}"
 
@@ -100,11 +109,25 @@ class Engine:
         t = self._find(tokens[1])
         if t is None:
             return f"N {title} UNKNOWN"
-        if t.remaining < 1:
+        cost = 2 if t.minutes > 90 else 1
+        if t.remaining < cost:
             return f"N {title} SPENT"
-        quality = Q_BASE - t.minutes * Q_CUT
-        t.remaining -= 1
+        quality = Q_BASE - t.minutes * Q_CUT - 7 * t.wear
+        if t.sides == 3:
+            contenders = sum(
+                1
+                for other in self.titles.values()
+                if other is not t
+                and other.sides > 0
+                and other.remaining > 0
+                and other.sides < ALLOT
+            )
+            if contenders >= 2:
+                quality -= 15
+        t.remaining -= cost
         t.sides += 1
+        t.batch_sides += 1
+        t.wear += 1
         self.cut_since_remaster += 1
         self.sides += 1
         return f"Q {tokens[1]} {quality}"
@@ -112,16 +135,21 @@ class Engine:
     def _remaster(self, tokens: list[str]) -> str:
         if len(tokens) != 1:
             return f"N {NO_TITLE} FMT"
-        if self.cut_since_remaster == 0:
-            # An idle remaster is a no-op: only the MEND line, and it is
-            # not counted in the trailer.
-            return f"MEND {len(self.titles)}"
-        lines = []
-        for name, t in self.titles.items():
-            t.remaining = ALLOT - t.sides
-            lines.append(f"R {name} {t.remaining}")
+        if self.cut_since_remaster:
+            for t in self.titles.values():
+                t.tax += t.batch_sides // 4
+                if t.remaining <= 0 and not t.courtesy_used:
+                    t.remaining = 1
+                    t.courtesy_used = True
+                else:
+                    t.remaining = ALLOT - t.sides - t.tax
+                t.batch_sides = 0
+                t.wear = 0
+            self.cut_since_remaster = 0
+        lines = [
+            f"R {name} {t.remaining}" for name, t in self.titles.items()
+        ]
         lines.append(f"MEND {len(self.titles)}")
-        self.cut_since_remaster = 0
         self.remasters += 1
         return "\n".join(lines)
 
