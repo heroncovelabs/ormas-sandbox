@@ -1857,13 +1857,14 @@ def where(cond, x, y, keep_attrs=None):
     """
     if keep_attrs is None:
         keep_attrs = _get_keep_attrs(default=False)
-    if keep_attrs is True:
+    keep_attrs_from_x = keep_attrs is True
+    if keep_attrs_from_x:
         # keep the attributes of x, the second parameter, by default to
         # be consistent with the `where` method of `DataArray` and `Dataset`
         keep_attrs = lambda attrs, context: getattr(x, "attrs", {})
 
     # alignment for three arguments is complicated, so don't support it yet
-    return apply_ufunc(
+    result = apply_ufunc(
         duck_array_ops.where,
         cond,
         x,
@@ -1873,6 +1874,25 @@ def where(cond, x, y, keep_attrs=None):
         dask="allowed",
         keep_attrs=keep_attrs,
     )
+
+    if keep_attrs_from_x and hasattr(result, "attrs"):
+        from .dataset import Dataset
+
+        result = result.copy(deep=False)
+        result.attrs = getattr(x, "attrs", {})
+
+        source_coords = getattr(x, "coords", {})
+        for name, coord in getattr(result, "coords", {}).items():
+            coord.attrs = getattr(source_coords.get(name), "attrs", {})
+
+        if isinstance(result, Dataset):
+            if not isinstance(x, Dataset):
+                result.attrs = {}
+            for name, variable in result.data_vars.items():
+                source = x.data_vars.get(name) if isinstance(x, Dataset) else x
+                variable.attrs = getattr(source, "attrs", {})
+
+    return result
 
 
 @overload
