@@ -272,7 +272,12 @@ class DataArrayRolling(Rolling["DataArray"]):
             raise ValueError("__iter__ is only supported for 1d-rolling")
         stops = np.arange(1, len(self.window_labels) + 1)
         starts = stops - int(self.window[0])
-        starts[: int(self.window[0])] = 0
+        if self.center[0]:
+            offset = (self.window[0] - 1) // 2
+            starts += offset
+            stops += offset
+        starts = np.maximum(starts, 0)
+        stops = np.minimum(stops, len(self.window_labels))
         for (label, start, stop) in zip(self.window_labels, starts, stops):
             window = self.obj.isel({self.dim[0]: slice(start, stop)})
 
