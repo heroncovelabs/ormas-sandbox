@@ -1934,10 +1934,15 @@ def _ensure_numeric(data: T_Xarray) -> T_Xarray:
 
     def to_floatable(x: DataArray) -> DataArray:
         if x.dtype.kind in "mM":
+            offset = (
+                np.datetime64("1970-01-01")
+                if x.dtype.kind == "M"
+                else np.timedelta64(0, "ns")
+            )
             return x.copy(
                 data=datetime_to_numeric(
                     x.data,
-                    offset=np.datetime64("1970-01-01"),
+                    offset=offset,
                     datetime_unit="ns",
                 ),
             )
