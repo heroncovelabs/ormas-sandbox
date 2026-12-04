@@ -13,10 +13,14 @@ from sphinx.util.nodes import clean_astext, process_only_nodes
 
 if TYPE_CHECKING:
     from sphinx.builders import Builder
+    from sphinx.domains.std import StandardDomain
     from sphinx.environment import BuildEnvironment
 
 
 logger = logging.getLogger(__name__)
+
+# special pages that may be referenced from a toctree without a source document
+SPECIAL_PAGES = ('genindex', 'modindex', 'search')
 
 
 class TocTree:
@@ -134,6 +138,22 @@ class TocTree:
                         reference = nodes.reference('', '', internal=True,
                                                     refuri=ref,
                                                     anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    elif ref in SPECIAL_PAGES and ref not in self.env.found_docs:
+                        # special pages (genindex, modindex, search) are
+                        # internal references without a source document
+                        std = cast("StandardDomain", self.env.get_domain('std'))
+                        refdoc, labelid, default_title = std.labels[ref]
+                        if not title:
+                            title = default_title
+                        anchorname = '#' + labelid if labelid else ''
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=refdoc,
+                                                    anchorname=anchorname,
                                                     *[nodes.Text(title)])
                         para = addnodes.compact_paragraph('', '', reference)
                         item = nodes.list_item('', para)

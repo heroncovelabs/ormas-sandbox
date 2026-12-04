@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 glob_re = re.compile(r'.*[*?\[].*')
 logger = logging.getLogger(__name__)
 
+# special pages that may be referenced from a toctree without a source document
+special_pages = ('genindex', 'modindex', 'search')
+
 
 def int_or_nothing(argument: str) -> int:
     if not argument:
@@ -118,6 +121,8 @@ class TocTree(SphinxDirective):
                 docname = docname_join(self.env.docname, docname)
                 if url_re.match(ref) or ref == 'self':
                     toctree['entries'].append((title, ref))
+                elif docname in special_pages and docname not in self.env.found_docs:
+                    toctree['entries'].append((title, docname))
                 elif docname not in self.env.found_docs:
                     if excluded(self.env.doc2path(docname, False)):
                         message = __('toctree contains reference to excluded document %r')
