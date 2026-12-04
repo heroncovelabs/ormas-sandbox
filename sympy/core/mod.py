@@ -174,6 +174,9 @@ class Mod(Function):
                     G *= cq
                     p *= int(cp/cq)
                     ok = True
+            elif p.is_integer and q == 1:
+                # e.g. Mod(3*i, 2) -> Mod(i, 2) for integer i
+                cp = cp % cq
             if not ok:
                 p = cp*p
                 q = cq*q
