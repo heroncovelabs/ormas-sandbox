@@ -561,7 +561,10 @@ class Add(Expr, AssocOp):
             if not im_or_z and not im:
                 return True
             if im and not im_or_z:
-                return False
+                # Imaginary terms may cancel each other, so the sum
+                # cannot be known to be nonzero just because the real
+                # part is zero (issue 15873).
+                return None
         if b.is_zero is False:
             return False
 
