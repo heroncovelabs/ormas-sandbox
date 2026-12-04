@@ -1772,6 +1772,52 @@ def dot(
     return result.transpose(*all_dims, missing_dims="ignore")
 
 
+def _restore_attrs_from_x(result, x):
+    """Restore attrs from ``x`` after ``where(..., keep_attrs=True)``.
+
+    ``keep_attrs=True`` keeps the attrs of ``x`` (the second argument),
+    including the attrs of its coordinates and, for datasets, of its data
+    variables.
+    """
+    from .dataarray import DataArray
+    from .dataset import Dataset
+    from .variable import Variable
+
+    if isinstance(result, Dataset):
+        if isinstance(x, Dataset):
+            result.attrs = dict(x.attrs)
+            for name in result.data_vars:
+                result[name].attrs = dict(x[name].attrs) if name in x.data_vars else {}
+            for name in result.coords:
+                result.coords[name].attrs = (
+                    dict(x.coords[name].attrs) if name in x.coords else {}
+                )
+        elif isinstance(x, DataArray):
+            result.attrs = {}
+            for name in result.data_vars:
+                result[name].attrs = dict(x.attrs) if name == x.name else {}
+            for name in result.coords:
+                result.coords[name].attrs = (
+                    dict(x.coords[name].attrs) if name in x.coords else {}
+                )
+        else:
+            result.attrs = {}
+            for name in result.data_vars:
+                result[name].attrs = {}
+            for name in result.coords:
+                result.coords[name].attrs = {}
+    elif isinstance(result, DataArray):
+        result.attrs = dict(x.attrs) if isinstance(x, (DataArray, Variable)) else {}
+        x_coords = getattr(x, "coords", {})
+        for name in result.coords:
+            result.coords[name].attrs = (
+                dict(x_coords[name].attrs) if name in x_coords else {}
+            )
+    elif isinstance(result, Variable):
+        result.attrs = dict(x.attrs) if isinstance(x, Variable) else {}
+    return result
+
+
 def where(cond, x, y, keep_attrs=None):
     """Return elements from `x` or `y` depending on `cond`.
 
@@ -1857,13 +1903,19 @@ def where(cond, x, y, keep_attrs=None):
     """
     if keep_attrs is None:
         keep_attrs = _get_keep_attrs(default=False)
-    if keep_attrs is True:
+
+    restore_attrs = keep_attrs is True
+    if restore_attrs:
         # keep the attributes of x, the second parameter, by default to
-        # be consistent with the `where` method of `DataArray` and `Dataset`
-        keep_attrs = lambda attrs, context: getattr(x, "attrs", {})
+        # be consistent with the `where` method of `DataArray` and `Dataset`.
+        # A single callable would also be used to merge coordinate attributes,
+        # which would overwrite them with the attributes of ``x`` itself.
+        # Instead, restore the attributes from ``x`` after applying the
+        # function. "override" preserves the usual naming behavior.
+        keep_attrs = "override"
 
     # alignment for three arguments is complicated, so don't support it yet
-    return apply_ufunc(
+    result = apply_ufunc(
         duck_array_ops.where,
         cond,
         x,
@@ -1873,6 +1925,9 @@ def where(cond, x, y, keep_attrs=None):
         dask="allowed",
         keep_attrs=keep_attrs,
     )
+    if restore_attrs:
+        result = _restore_attrs_from_x(result, x)
+    return result
 
 
 @overload
