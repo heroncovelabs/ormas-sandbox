@@ -7,6 +7,7 @@ from sympy.core import (Basic, S, Add, Mul, Pow, Symbol, sympify, expand_mul,
                         expand_power_exp)
 from sympy.core.compatibility import iterable, ordered, range, as_int
 from sympy.core.evaluate import global_evaluate
+from sympy.core.facts import InconsistentAssumptions
 from sympy.core.function import expand_log, count_ops, _mexpand, _coeff_isneg, nfloat
 from sympy.core.numbers import Float, I, pi, Rational, Integer
 from sympy.core.rules import Transform
@@ -251,8 +252,19 @@ def posify(eq):
             eq[i] = e.subs(reps)
         return f(eq), {r: s for s, r in reps.items()}
 
-    reps = {s: Dummy(s.name, positive=True)
-                 for s in eq.free_symbols if s.is_positive is None}
+    reps = {}
+    for s in eq.free_symbols:
+        if s.is_positive is None:
+            assumptions = {k: v for k, v in s.assumptions0.items()
+                           if k != 'positive'}
+            try:
+                reps[s] = Dummy(s.name, positive=True, **assumptions)
+            except InconsistentAssumptions:
+                # Some assumptions are only consistent while the symbol is
+                # not known to be real; keep those compatible with positive.
+                reps[s] = Dummy(
+                    s.name, positive=True,
+                    **{k: v for k, v in assumptions.items() if v})
     eq = eq.subs(reps)
     return eq, {r: s for s, r in reps.items()}
 
