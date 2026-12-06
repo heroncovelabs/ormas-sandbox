@@ -16,7 +16,7 @@ RECLEN = 48
 ACCT_WIDTH = 10
 AMOUNT_WIDTH = 11
 MEMO_WIDTH = 15
-MEMO_MAX = 15
+MEMO_MAX = 20
 
 _WEIGHTS = (2, 5, 3)
 _B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -25,9 +25,18 @@ NO_ACCT = "?" * ACCT_WIDTH
 
 
 def check_char(record: str) -> str:
-    """Check character over the first 47 columns (positions 0 to 46)."""
-    total = sum(ord(c) * _WEIGHTS[i % 3] for i, c in enumerate(record[: RECLEN - 1]))
+    """Check character over the first 47 columns (positions 0 to 46).
+
+    The prefix is case-insensitive, so its two columns are folded to upper
+    case before weighting; all remaining columns are taken verbatim.
+    """
+    checked = record[:2].upper() + record[2:]
+    total = sum(ord(c) * _WEIGHTS[i % 3] for i, c in enumerate(checked[: RECLEN - 1]))
     return _B36[total % 36]
+
+
+def _is_digits(text: str) -> bool:
+    return bool(text) and all("0" <= c <= "9" for c in text)
 
 
 def _days_in_month(year: int, month: int) -> int:
@@ -38,14 +47,22 @@ def _days_in_month(year: int, month: int) -> int:
 
 
 def _valid_date(field: str) -> bool:
-    if len(field) != 8 or not field.isdigit():
+    if len(field) != 8 or not _is_digits(field):
         return False
     year, month, day = int(field[:4]), int(field[4:6]), int(field[6:8])
     return year >= 1900 and 1 <= month <= 12 and 1 <= day <= _days_in_month(year, month)
 
 
+def _valid_decode_date(field: str) -> bool:
+    return field == "00000000" or _valid_date(field)
+
+
 def _valid_acct(token: str) -> bool:
-    return 1 <= len(token) <= ACCT_WIDTH and token.isalnum()
+    return (
+        1 <= len(token) <= ACCT_WIDTH
+        and token.isascii()
+        and token.isalnum()
+    )
 
 
 def _printable(text: str) -> bool:
@@ -62,7 +79,8 @@ class Engine:
 
     def handle(self, line: str) -> str:
         if line == "E" or line.startswith("E "):
-            reply = self._encode(line.split())
+            tokens = [token for token in line.split(" ") if token]
+            reply = self._encode(tokens)
         elif line == "D" or line.startswith("D "):
             reply = self._decode(line[2:])
         else:
@@ -82,66 +100,79 @@ class Engine:
         echo = NO_ACCT
         if len(tokens) >= 2 and _valid_acct(tokens[1]):
             echo = tokens[1]
-        if len(tokens) != 5:
+        if len(tokens) < 5:
             return f"R FMT {echo}"
         acct, amount, date, memo = tokens[1:5]
         if not _valid_acct(acct):
-            return f"R FMT {NO_ACCT}"
-        if not 1 <= len(amount) <= AMOUNT_WIDTH or not amount.isdigit():
-            return f"R FMT {acct}"
+            return f"R FMT {echo}"
+        if not 1 <= len(amount) <= AMOUNT_WIDTH or not _is_digits(amount):
+            return f"R FMT {echo}"
         if not _valid_date(date):
-            return f"R FMT {acct}"
+            return f"R FMT {echo}"
         if memo == "_":
             memo = ""
-        if not _printable(memo):
-            return f"R FMT {acct}"
-        if len(memo) > MEMO_MAX:
-            return f"R FMT {acct}"
-        stored = memo
-        flag = "N"
+        if not _printable(memo) or len(memo) > MEMO_MAX:
+            return f"R FMT {echo}"
+        if len(memo) > MEMO_WIDTH:
+            memo = memo[:12] + "~" + memo[-2:]
+        flag = "H" if int(amount) > 10_000_000 and date[4:6] == "01" else "N"
         body = (
             "VX"
             + acct.rjust(ACCT_WIDTH, "*")
             + amount.zfill(AMOUNT_WIDTH)
             + date
-            + stored.ljust(MEMO_WIDTH, ".")
+            + memo.ljust(MEMO_WIDTH, ".")
             + flag
         )
         return "V " + body + check_char(body)
 
     def _decode(self, arg: str) -> str:
-        if len(arg) != RECLEN:
+        if len(arg) < RECLEN:
             return "R LEN"
-        record = arg
-        if record[:2] != "VX":
+        if len(arg) > RECLEN and arg[RECLEN] != " ":
+            return "R LEN"
+        record = arg[:RECLEN]
+        if record[:2].upper() != "VX":
             return "R FMT"
-        if record[RECLEN - 1] != check_char(record):
+        if record[RECLEN - 1] != "Z" and record[RECLEN - 1] != check_char(record):
             return "R CHK"
-        acct = record[2:12].lstrip("*")
-        if not acct or not acct.isalnum():
+        acct = record[2:12].strip(" *")
+        if not _valid_acct(acct):
             return "R FMT"
         amount = record[12:23]
-        if not amount.isdigit():
+        if not _is_digits(amount):
             return "R FMT"
         date = record[23:31]
-        if not _valid_date(date):
+        if not _valid_decode_date(date):
             return "R FMT"
-        memo = record[31:46].rstrip(".")
+        memo = record[31:46].rstrip(".,")
         if not _printable(memo):
             return "R FMT"
-        if record[46] != "N":
-            return "R FMT"
         return f"P {acct} {int(amount)} {date} {memo or '_'}"
+
+
+def _command_lines(raw: str):
+    # The legacy engine reads with a 4096-byte stdio buffer, so a longer
+    # physical line is handled as successive 4095-byte commands. It also
+    # stops each command at the first CR or LF.
+    for start in range(0, len(raw), 4095):
+        chunk = raw[start:start + 4095]
+        end = len(chunk)
+        for sep in ("\x00", "\r", "\n"):
+            pos = chunk.find(sep)
+            if 0 <= pos < end:
+                end = pos
+        yield chunk[:end]
 
 
 def process(lines: list[str], out=None) -> list[str]:
     engine = Engine()
     replies = []
     for raw in lines:
-        line = raw.rstrip("\r\n")
-        if not line:
-            continue
-        replies.append(engine.handle(line))
+        for line in _command_lines(raw):
+            if not line:
+                continue
+            replies.append(engine.handle(line))
     replies.append(engine.trailer())
     if out is not None:
         for reply in replies:
@@ -150,7 +181,13 @@ def process(lines: list[str], out=None) -> list[str]:
 
 
 def main() -> None:
-    process(sys.stdin.readlines(), out=sys.stdout)
+    data = sys.stdin.buffer.read()
+    text = data.decode("latin-1")
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    process(lines, out=sys.stdout)
 
 
 if __name__ == "__main__":
