@@ -10,21 +10,50 @@ from __future__ import annotations
 
 import sys
 
-BAY, SHELVED, OUT, LEDGE, GONE = 0, 1, 2, 3, 4
+BAY, SHELVED, OUT, LEDGE, GONE, WAIVED = 0, 1, 2, 3, 4, 5
 CAP = 4
+SHORT_AFTER = 3  # a lane that has run this many rounds sends one parcel fewer
+LIFT_EVERY = 3  # every third parcel a sender lodges is lifted
+LIFT = 15
+NOTCH = 25  # an adjusted score landing on a multiple of NOTCH gains one more
+SAG = 35  # per bounce
+DRAG = 5  # per round the lane had run when the parcel was shelved
+DISTRUST = 10  # parcels lodged by a sender with DISTRUST_AFTER bounces or more
+DISTRUST_AFTER = 2
 
 
 class Parcel:
-    __slots__ = ("pid", "sender", "lane", "heft", "state", "stamp", "bounced")
+    __slots__ = (
+        "pid", "sender", "lane", "heft", "state", "stamp", "bounces", "lifted",
+        "distrusted", "ledger_distrusted", "drag", "lodged_at",
+    )
 
-    def __init__(self, pid, sender, lane, heft):
+    def __init__(
+        self, pid, sender, lane, heft, lifted, distrusted, ledger_distrusted,
+        lodged_at,
+    ):
         self.pid = pid
         self.sender = sender
         self.lane = lane
         self.heft = heft
         self.state = BAY
         self.stamp = 0
-        self.bounced = False
+        self.bounces = 0
+        self.lifted = lifted
+        self.distrusted = distrusted
+        self.ledger_distrusted = ledger_distrusted
+        self.drag = 0
+        self.lodged_at = lodged_at  # lane's departed rounds at lodge time
+
+    def score(self):
+        s = self.heft - SAG * self.bounces - DRAG * self.drag
+        if self.lifted:
+            s += LIFT
+        if self.distrusted:
+            s -= DISTRUST
+        if s != self.heft and s % NOTCH == 0:
+            s += 1
+        return max(s, 1)
 
 
 class Engine:
@@ -33,6 +62,10 @@ class Engine:
         self.senders: dict[str, bool] = {}  # registration order
         self.lane_order: list[str] = []
         self.shelves: dict[str, list[str]] = {}
+        self.lane_rounds: dict[str, int] = {}  # VOID rounds included
+        self.lane_runs: dict[str, int] = {}  # departed rounds only (ledgered)
+        self.lodged_by: dict[str, int] = {}
+        self.bounced_by: dict[str, int] = {}
         self.parcels: dict[str, Parcel] = {}
         self.bay: list[str] = []    # lodge order
         self.ledge: list[str] = []  # bounce order
@@ -106,6 +139,8 @@ class Engine:
             self._emit(f"R {s} DUP")
             return
         self.senders[s] = True
+        self.lodged_by[s] = 0
+        self.bounced_by[s] = 0
         self.c_reg += 1
         self._emit(f"OK {s}")
 
@@ -121,6 +156,8 @@ class Engine:
             self._emit(f"R {l} DUP")
             return
         self.shelves[l] = []
+        self.lane_rounds[l] = 0
+        self.lane_runs[l] = 0
         self.lane_order.append(l)
         self.c_lane += 1
         self._emit(f"OK {l}")
@@ -150,7 +187,19 @@ class Engine:
         if pid in self.parcels:
             self._emit(f"R {pid} DUP")
             return
-        self.parcels[pid] = Parcel(pid, s, l, heft)
+        self.lodged_by[s] += 1
+        lifted = self.lodged_by[s] % LIFT_EVERY == 0
+        distrusted = self.bounced_by[s] >= DISTRUST_AFTER
+        bounced_parcels = sum(
+            1 for q in self.parcels.values() if q.sender == s and q.bounces
+        )
+        # The ledger counts bounced parcels, not bounces; the square re-derives
+        # distrust from that.
+        ledger_distrusted = bounced_parcels >= DISTRUST_AFTER
+        self.parcels[pid] = Parcel(
+            pid, s, l, heft, lifted, distrusted, ledger_distrusted,
+            self.lane_runs[l],
+        )
         self.bay.append(pid)
         self.c_lodge += 1
         self._emit(f"OK {pid}")
@@ -158,6 +207,7 @@ class Engine:
     def _place(self, p):
         p.stamp = self.stamp_next
         self.stamp_next += 1
+        p.drag = self.lane_rounds[p.lane]
         p.state = SHELVED
         self.shelves[p.lane].append(p.pid)
         self._emit(f"PUT {p.pid} {p.lane}")
@@ -166,16 +216,14 @@ class Engine:
         if len(parts) != 1:
             self._emit("R SHELVE FMT")
             return
-        n = 0
-        for pid in self.bay:
-            self._place(self.parcels[pid])
-            n += 1
+        arriving = [self.parcels[pid] for pid in self.ledge + self.bay]
         self.bay = []
-        for pid in self.ledge:
-            self._place(self.parcels[pid])
-            n += 1
         self.ledge = []
-        self._emit(f"OK {n}")
+        for l in self.lane_order:
+            for p in arriving:
+                if p.lane == l:
+                    self._place(p)
+        self._emit(f"OK {len(arriving)}")
 
     def _cmd_round(self, parts):
         if len(parts) != 2:
@@ -190,20 +238,23 @@ class Engine:
             return
         shelf = self.shelves[l]
         self.c_round += 1
+        cap = self._capacity(l)
+        self.lane_rounds[l] += 1
         if not shelf:
             self._emit(f"VOID {l}")
             return
         self._close_window()
+        self.lane_runs[l] += 1
         manifest = []
-        k = min(CAP, len(shelf))
+        k = min(cap, len(shelf))
         for _ in range(k):
             best = None
             for pid in shelf:
                 p = self.parcels[pid]
                 if (
                     best is None
-                    or p.heft > best.heft
-                    or (p.heft == best.heft and p.stamp < best.stamp)
+                    or p.score() > best.score()
+                    or (p.score() == best.score() and p.stamp < best.stamp)
                 ):
                     best = p
             shelf.remove(best.pid)
@@ -214,6 +265,9 @@ class Engine:
         self.window_open = True
         self.window_bounced = set()
         self._emit(f"RAN {l} {k}")
+
+    def _capacity(self, lane):
+        return CAP - 1 if self.lane_rounds[lane] >= SHORT_AFTER else CAP
 
     def _cmd_bounce(self, parts):
         if len(parts) != 2:
@@ -234,7 +288,8 @@ class Engine:
         p = self.parcels[pid]
         self.window_bounced.add(pid)
         p.state = LEDGE
-        p.bounced = True
+        p.bounces += 1
+        self.bounced_by[p.sender] += 1
         self.ledge.append(pid)
         self.c_bounce += 1
         self._emit(f"OK {pid}")
@@ -255,7 +310,7 @@ class Engine:
             self.bay.remove(pid)
         else:
             self.shelves[p.lane].remove(pid)
-        p.state = GONE
+        p.state = WAIVED
         self.c_waive += 1
         self._emit(f"OK {pid}")
 
@@ -264,6 +319,26 @@ class Engine:
             self._emit("R SQUARE FMT")
             return
         self.c_square += 1
+        # The recount replays the ledger: every lodged parcel that has not
+        # departed is put back on its shelf, withdrawn ones included. The
+        # ledger only records whether a parcel ever bounced, not how often,
+        # and knows nothing of VOID rounds, so drag is re-derived from the
+        # departed rounds each parcel was lodged behind.
+        self._close_window()
+        self.bay = []
+        self.ledge = []
+        for l in self.lane_order:
+            self.shelves[l] = []
+            self.lane_rounds[l] = self.lane_runs[l]
+        for p in self.parcels.values():
+            p.bounces = min(p.bounces, 1)
+            p.distrusted = p.ledger_distrusted
+            if p.state != GONE:
+                p.state = SHELVED
+                p.drag = p.lodged_at
+                p.stamp = self.stamp_next
+                self.stamp_next += 1
+                self.shelves[p.lane].append(p.pid)
         for l in self.lane_order:
             names = " ".join(self.shelves[l])
             self._emit(f"SQ {l} {names}" if names else f"SQ {l}")
@@ -295,10 +370,12 @@ class Engine:
             self._emit(f"R {s} WHO")
             return
         held = [
-            p for p in self.parcels.values() if p.sender == s and p.state == SHELVED
+            pid
+            for l in self.lane_order
+            for pid in self.shelves[l]
+            if self.parcels[pid].sender == s
         ]
-        held.sort(key=lambda p: p.stamp)
-        joined = " ".join(p.pid for p in held)
+        joined = " ".join(held)
         self._emit(f"FOR {s} {joined}" if joined else f"FOR {s}")
 
     def _cmd_roll(self, parts):
