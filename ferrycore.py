@@ -29,13 +29,18 @@ def _parse_span(tok: str) -> int | None:
 
 
 class Vehicle:
-    def __init__(self, vid: str, span: int, reg: int) -> None:
+    def __init__(self, vid: str, span: int, reg: int, lean: int = 0) -> None:
         self.id = vid
         self.span = span
         self.reg = reg  # registration order, 0-based
-        self.lean = 0  # standing lean (internal; never printed)
+        self.lean = lean  # standing lean (internal; never printed)
         self.queued = False
         self.aboard = False  # boarded the most recent sailing
+        self.qtime = 0  # join order assigned by the queue clock
+        self.lifetime_misses = 0
+        self.streak = 0  # consecutive misses
+        self.urgent = False
+        self.clean_crossings = 0
 
 
 class Engine:
@@ -45,6 +50,13 @@ class Engine:
     def __init__(self, out=None):
         self.vehicles: dict[str, Vehicle] = {}
         self.order: list[Vehicle] = []  # registration order
+        # Parallel ledger state replaying accepted V/Q/G events under book
+        # rules; K copies its leans into the live vehicles.
+        self.book_vehicles: dict[str, Vehicle] = {}
+        self.book_order: list[Vehicle] = []
+        self.qclock = 0
+        self.book_qclock = 0
+        self.registration_tie_mode = False
         self.c_sail = 0
         self.c_sq = 0
         self.c_rej = 0
@@ -89,9 +101,13 @@ class Engine:
         if parts[1] in self.vehicles:
             self._reject(parts[1], "DUP")
             return
-        v = Vehicle(parts[1], span, len(self.order))
+        reg = len(self.order)
+        v = Vehicle(parts[1], span, reg, lean=2 * self.c_sq)
         self.vehicles[parts[1]] = v
         self.order.append(v)
+        bv = Vehicle(parts[1], span, reg, lean=0)
+        self.book_vehicles[parts[1]] = bv
+        self.book_order.append(bv)
         self._emit(f"OK {len(self.order)}")
 
     def _join(self, parts: list[str]) -> None:
@@ -106,49 +122,106 @@ class Engine:
             self._reject(parts[1], "QUEUED")
             return
         v.queued = True
+        self.qclock += 1
+        v.qtime = self.qclock
+        self.registration_tie_mode = False
+        self._book_join(parts[1])
         self._emit(f"Q {v.id}")
+
+    def _book_join(self, vid: str) -> None:
+        bv = self.book_vehicles.get(vid)
+        if bv is None:
+            return
+        if bv.queued or bv.aboard:
+            return  # the book silently ignores this join
+        bv.queued = True
+        self.book_qclock += 1
+        bv.qtime = self.book_qclock
 
     def _sail(self, parts: list[str]) -> None:
         if len(parts) != 1:
             self._reject(self._echo(parts), "FMT")
             return
+        self._book_sail()
         self.c_sail += 1
         for v in self.order:
             v.aboard = False  # last crossing's passengers disembark
         waiting = [v for v in self.order if v.queued]
-        if not waiting:
-            return  # the sailing departs empty; nothing to print
-        # descending standing lean, ties by registration order; skip
-        # what does not fit and keep going down the list
-        waiting.sort(key=lambda v: (-v.lean, v.reg))
+        if self.registration_tie_mode:
+            waiting.sort(
+                key=lambda v: (0, v.reg) if v.urgent else (1, -v.lean, v.reg)
+            )
+        else:
+            waiting.sort(
+                key=lambda v: (0, v.reg) if v.urgent else (1, -v.lean, v.qtime)
+            )
         used = 0
         boarded = []
         for v in waiting:
-            if used + v.span <= DECK_CAP:
-                used += v.span
+            fit = v.span
+            if v.clean_crossings >= 3:
+                fit = max(1, v.span - 1)
+            if used + fit <= DECK_CAP:
+                used += fit
                 boarded.append(v)
                 self._emit(f"G {v.id}")
         for v in boarded:
+            if v.lean == 0:
+                v.clean_crossings += 1
             v.lean = 0
             v.queued = False
             v.aboard = True
+            v.streak = 0
+            v.urgent = False
         left = 0
         for v in waiting:
             if v.queued:  # left behind at this sailing
                 left += 1
-                v.lean += v.span
+                v.urgent = False
+                v.lifetime_misses += 1
+                v.lean += v.span + v.lifetime_misses
+                v.streak += 1
+                if v.streak == 3:
+                    v.urgent = True
         self._emit(f"GEND {len(boarded)} {left}")
+
+    def _book_sail(self) -> None:
+        for bv in self.book_order:
+            bv.aboard = False
+        waiting = [bv for bv in self.book_order if bv.queued]
+        waiting.sort(key=lambda bv: (-bv.lean, bv.reg))
+        used = 0
+        boarded = []
+        for bv in waiting:
+            if used + bv.span <= DECK_CAP:
+                used += bv.span
+                boarded.append(bv)
+        for bv in boarded:
+            if bv.lean == 0:
+                bv.clean_crossings += 1
+            bv.lean = 0
+            bv.queued = False
+            bv.aboard = True
+            bv.streak = 0
+            bv.urgent = False
+        for bv in waiting:
+            if bv.queued:  # left behind at this sailing
+                bv.urgent = False
+                bv.lifetime_misses += 1
+                bv.lean += bv.span
+                bv.streak += 1
+                if bv.streak == 3:
+                    bv.urgent = True
 
     def _square(self, parts: list[str]) -> None:
         if len(parts) != 1:
             self._reject(self._echo(parts), "FMT")
             return
         self.c_sq += 1
-        # the live accrual already follows the ledger rules (span per
-        # missed sailing, reset on boarding), so recomputing the book
-        # reproduces the running values exactly; the squaring squares
-        # the book, it never tilts it
-        positive = sum(1 for v in self.order if v.lean > 0)
+        positive = sum(1 for bv in self.book_order if bv.lean > 0)
+        for bv in self.book_order:
+            self.vehicles[bv.id].lean = bv.lean
+        self.registration_tie_mode = True
         self._emit(f"KOK {positive}")
 
     def finish(self) -> None:
