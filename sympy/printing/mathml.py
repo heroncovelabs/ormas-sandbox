@@ -743,11 +743,6 @@ class MathMLPresentationPrinter(MathMLPrinterBase):
         return mrow
 
     def _print_Symbol(self, sym, style='plain'):
-        x = self.dom.createElement('mi')
-
-        if style == 'bold':
-            x.setAttribute('mathvariant', 'bold')
-
         def join(items):
             if len(items) > 1:
                 mrow = self.dom.createElement('mrow')
@@ -778,28 +773,27 @@ class MathMLPresentationPrinter(MathMLPrinterBase):
         subs = [translate(sub) for sub in subs]
 
         mname = self.dom.createElement('mi')
+        if style == 'bold':
+            mname.setAttribute('mathvariant', 'bold')
         mname.appendChild(self.dom.createTextNode(name))
         if len(supers) == 0:
             if len(subs) == 0:
-                x.appendChild(self.dom.createTextNode(name))
-            else:
-                msub = self.dom.createElement('msub')
-                msub.appendChild(mname)
-                msub.appendChild(join(subs))
-                x.appendChild(msub)
+                return mname
+            msub = self.dom.createElement('msub')
+            msub.appendChild(mname)
+            msub.appendChild(join(subs))
+            return msub
         else:
             if len(subs) == 0:
                 msup = self.dom.createElement('msup')
                 msup.appendChild(mname)
                 msup.appendChild(join(supers))
-                x.appendChild(msup)
-            else:
-                msubsup = self.dom.createElement('msubsup')
-                msubsup.appendChild(mname)
-                msubsup.appendChild(join(subs))
-                msubsup.appendChild(join(supers))
-                x.appendChild(msubsup)
-        return x
+                return msup
+            msubsup = self.dom.createElement('msubsup')
+            msubsup.appendChild(mname)
+            msubsup.appendChild(join(subs))
+            msubsup.appendChild(join(supers))
+            return msubsup
 
     def _print_MatrixSymbol(self, sym):
         return self._print_Symbol(sym, style=self._settings['mat_symbol_style'])
