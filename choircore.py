@@ -7,6 +7,22 @@ the concert seating, ``W`` runs a reseat audit), writes reply lines and
 an ``X`` trailer at EOF.
 Format reference: ``docs/SPEC.md`` (note the drift warning at the top
 of that file; the legacy engine's behavior is the contract).
+
+Where the legacy engine departs from the spec, this module follows the
+engine:
+
+* A rehearsal right after the singer's own previous rehearsal (no
+  absence in between) earns a streak bonus of ``STREAK_BONUS``.
+* From the ``WAVER_ABSENCES``-th recorded absence on, a singer wavers:
+  rehearsal credit is halved (rounded down) until the singer is seated
+  in a concert's front three. Every later absence wavers them again.
+* Level standings seat the most recent rehearsal first, then by
+  enrollment order; a reseat audit forgets rehearsal recency.
+* A concert with nobody enrolled still prints ``CEND 0``.
+* Once a concert has been held, a newcomer starts with a standing of
+  their row times the number of singers wavering at enrollment.
+* The reseat audit replays the spec arithmetic (no streaks, no
+  wavering) and installs those standings.
 """
 
 from __future__ import annotations
@@ -16,6 +32,8 @@ import sys
 ID_MAX = 8
 ROWS = ("1", "2", "3", "4")
 NO_SINGER = "????????"
+STREAK_BONUS = 2
+WAVER_ABSENCES = 3
 
 
 def _valid_id(token: str) -> bool:
@@ -23,10 +41,14 @@ def _valid_id(token: str) -> bool:
 
 
 class Singer:
-    def __init__(self, row: int, index: int) -> None:
+    def __init__(self, row: int, index: int, standing: int) -> None:
         self.row = row
         self.index = index  # enrollment order
-        self.standing = 0  # bench standing (never printed)
+        self.standing = standing  # bench standing (never printed)
+        self.on_streak = False  # own previous P/A was a rehearsal
+        self.absences = 0
+        self.wavering = False
+        self.last_rehearsal = 0  # recency stamp, 0 = none since audit
 
 
 class Engine:
@@ -36,6 +58,7 @@ class Engine:
         self.singers: dict[str, Singer] = {}
         self.order: list[str] = []  # enrollment order
         self.ledger: list[tuple[str, str]] = []  # full event ledger
+        self.clock = 0  # rehearsal recency counter
         self.enrolled = 0
         self.rehearsals = 0
         self.absences = 0
@@ -83,7 +106,12 @@ class Engine:
         if tokens[1] in self.singers:
             self._reject(singer, "DUP")
             return
-        self.singers[tokens[1]] = Singer(int(tokens[2]), len(self.order))
+        row = int(tokens[2])
+        standing = 0
+        if self.concerts > 0:
+            wavering = sum(sg.wavering for sg in self.singers.values())
+            standing = row * wavering
+        self.singers[tokens[1]] = Singer(row, len(self.order), standing)
         self.order.append(tokens[1])
         self.ledger.append(("E", tokens[1]))
         self.enrolled += 1
@@ -101,7 +129,13 @@ class Engine:
         if sg is None:
             self._reject(singer, "UNKNOWN")
             return
-        sg.standing += sg.row
+        credit = sg.row + (STREAK_BONUS if sg.on_streak else 0)
+        if sg.wavering:
+            credit //= 2
+        sg.standing += credit
+        sg.on_streak = True
+        self.clock += 1
+        sg.last_rehearsal = self.clock
         self.ledger.append(("P", tokens[1]))
         self.rehearsals += 1
         self._emit(f"P {tokens[1]}")
@@ -119,6 +153,10 @@ class Engine:
             self._reject(singer, "UNKNOWN")
             return
         sg.standing = max(0, sg.standing - 2 * sg.row)
+        sg.on_streak = False
+        sg.absences += 1
+        if sg.absences >= WAVER_ABSENCES:
+            sg.wavering = True
         self.ledger.append(("A", tokens[1]))
         self.absences += 1
         self._emit(f"A {tokens[1]}")
@@ -129,21 +167,29 @@ class Engine:
             standings, key=lambda n: (-standings[n], self.singers[n].index)
         )
 
+    def _live_seating(self) -> list[str]:
+        """Descending standing; ties by latest rehearsal, then enrollment."""
+        return sorted(
+            self.singers,
+            key=lambda n: (
+                -self.singers[n].standing,
+                -self.singers[n].last_rehearsal,
+                self.singers[n].index,
+            ),
+        )
+
     def _concert(self, tokens: list[str]) -> None:
         if len(tokens) != 1:
             self._reject(NO_SINGER, "FMT")
             return
-        if self.singers:
-            names = self._seating(
-                {name: sg.standing for name, sg in self.singers.items()}
-            )
-            for name in names:
-                self._emit(f"C {name}")
-            self._emit(f"CEND {len(names)}")
-            # The first three seats carried the concert.
-            for name in names[:3]:
-                self.singers[name].standing = 0
-        # A concert with no singers enrolled prints no seating.
+        names = self._live_seating()
+        for name in names:
+            self._emit(f"C {name}")
+        self._emit(f"CEND {len(names)}")
+        # The first three seats carried the concert.
+        for name in names[:3]:
+            self.singers[name].standing = 0
+            self.singers[name].wavering = False
         self.ledger.append(("C", ""))
         self.concerts += 1
 
@@ -152,7 +198,7 @@ class Engine:
             self._reject(NO_SINGER, "FMT")
             return
         # Recompute every standing from the full ledger, replacing the
-        # live values (the reseat mirrors the bench, it never moves it).
+        # live values.
         replay: dict[str, int] = {}
         for kind, name in self.ledger:
             if kind == "E":
@@ -166,6 +212,7 @@ class Engine:
                     replay[reset] = 0
         for name, standing in replay.items():
             self.singers[name].standing = standing
+            self.singers[name].last_rehearsal = 0
         self.reseats += 1
         self._emit(f"WOK {sum(1 for st in replay.values() if st > 0)}")
 
