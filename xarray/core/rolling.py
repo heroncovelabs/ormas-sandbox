@@ -270,9 +270,17 @@ class DataArrayRolling(Rolling["DataArray"]):
     def __iter__(self) -> Iterator[tuple[RollingKey, DataArray]]:
         if self.ndim > 1:
             raise ValueError("__iter__ is only supported for 1d-rolling")
-        stops = np.arange(1, len(self.window_labels) + 1)
-        starts = stops - int(self.window[0])
-        starts[: int(self.window[0])] = 0
+        size = len(self.window_labels)
+        window = int(self.window[0])
+        stops = np.arange(1, size + 1)
+        if self.center[0]:
+            # center the window on each label, truncating at the bounds
+            offsets = np.arange(size) - window // 2
+            starts = np.clip(offsets, 0, size)
+            stops = np.clip(offsets + window, 0, size)
+        else:
+            starts = stops - window
+            starts[:window] = 0
         for (label, start, stop) in zip(self.window_labels, starts, stops):
             window = self.obj.isel({self.dim[0]: slice(start, stop)})
 
