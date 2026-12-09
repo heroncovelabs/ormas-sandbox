@@ -10,6 +10,7 @@ from docutils.parsers.rst.directives.misc import Include as BaseInclude
 
 from sphinx import addnodes
 from sphinx.domains.changeset import VersionChange  # NOQA  # for compatibility
+from sphinx.environment.adapters.toctree import _get_special_doc_labels
 from sphinx.locale import _, __
 from sphinx.util import docname_join, logging, url_re
 from sphinx.util.docutils import SphinxDirective
@@ -85,6 +86,7 @@ class TocTree(SphinxDirective):
 
         ret: List[Node] = []
         excluded = Matcher(self.config.exclude_patterns)
+        special_docs = _get_special_doc_labels(self.env)
         for entry in self.content:
             if not entry:
                 continue
@@ -122,6 +124,12 @@ class TocTree(SphinxDirective):
                     if excluded(self.env.doc2path(docname, False)):
                         message = __('toctree contains reference to excluded document %r')
                         subtype = 'excluded'
+                    elif ref in special_docs:
+                        toctree['entries'].append((title, ref))
+                        continue
+                    elif docname in special_docs:
+                        toctree['entries'].append((title, docname))
+                        continue
                     else:
                         message = __('toctree contains reference to nonexisting document %r')
                         subtype = 'not_readable'

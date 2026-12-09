@@ -1,6 +1,6 @@
 """Toctree adapter for sphinx.environment."""
 
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from docutils import nodes
 from docutils.nodes import Element, Node
@@ -13,10 +13,29 @@ from sphinx.util.nodes import clean_astext, process_only_nodes
 
 if TYPE_CHECKING:
     from sphinx.builders import Builder
+    from sphinx.domains.std import StandardDomain
     from sphinx.environment import BuildEnvironment
 
 
 logger = logging.getLogger(__name__)
+
+
+def _get_special_doc_labels(env: "BuildEnvironment") -> Dict[str, Tuple[str, str, str]]:
+    """Return mapping of special generated document names (such as genindex,
+    modindex, search, and domain indices) to ``(docname, labelid, title)`` tuples.
+    """
+    std = cast("StandardDomain", env.get_domain('std'))
+    labels: Dict[str, Tuple[str, str, str]] = {}
+    for name in std.initial_data['labels']:
+        if name in std.labels:
+            labels[name] = std.labels[name]
+    for domain in env.domains.values():
+        for index in domain.indices:
+            if index.name and index.localname:
+                docname = f'{domain.name}-{index.name}'
+                if docname in std.labels:
+                    labels[docname] = std.labels[docname]
+    return labels
 
 
 class TocTree:
@@ -139,6 +158,20 @@ class TocTree:
                         item = nodes.list_item('', para)
                         # don't show subitems
                         toc = nodes.bullet_list('', item)
+                    elif ref not in self.env.tocs and ref in special_docs:
+                        refdoc, labelid, sectname = special_docs[ref]
+                        if not title:
+                            title = sectname
+                        reference = nodes.reference(
+                            '', '', internal=True,
+                            refuri=refdoc,
+                            anchorname='#' + labelid if labelid else '',
+                            *[nodes.Text(title)],
+                        )
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
                     else:
                         if ref in parents:
                             logger.warning(__('circular toctree references '
@@ -224,6 +257,7 @@ class TocTree:
         # NOTE: previously, this was separate=True, but that leads to artificial
         # separation when two or more toctree entries form a logical unit, so
         # separating mode is no longer used -- it's kept here for history's sake
+        special_docs = _get_special_doc_labels(self.env)
         tocentries = _entries_from_toctree(toctree, [], separate=False)
         if not tocentries:
             return None

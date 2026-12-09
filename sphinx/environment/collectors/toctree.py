@@ -8,7 +8,7 @@ from docutils.nodes import Element, Node
 from sphinx import addnodes
 from sphinx.application import Sphinx
 from sphinx.environment import BuildEnvironment
-from sphinx.environment.adapters.toctree import TocTree
+from sphinx.environment.adapters.toctree import TocTree, _get_special_doc_labels
 from sphinx.environment.collectors import EnvironmentCollector
 from sphinx.locale import __
 from sphinx.transforms import SphinxContentsFilter
@@ -131,6 +131,7 @@ class TocTreeCollector(EnvironmentCollector):
         assigned: Set[str] = set()
         old_secnumbers = env.toc_secnumbers
         env.toc_secnumbers = {}
+        special_docs = _get_special_doc_labels(env)
 
         def _walk_toc(
             node: Element, secnums: Dict, depth: int, titlenode: Optional[nodes.title] = None
@@ -172,7 +173,8 @@ class TocTreeCollector(EnvironmentCollector):
             if depth == 0:
                 return
             for (_title, ref) in toctreenode['entries']:
-                if url_re.match(ref) or ref == 'self':
+                if (url_re.match(ref) or ref == 'self' or
+                        (ref not in env.tocs and ref in special_docs)):
                     # don't mess with those
                     continue
                 elif ref in assigned:
@@ -256,7 +258,8 @@ class TocTreeCollector(EnvironmentCollector):
                         _walk_doctree(docname, subnode, secnum)
                 elif isinstance(subnode, addnodes.toctree):
                     for _title, subdocname in subnode['entries']:
-                        if url_re.match(subdocname) or subdocname == 'self':
+                        if (url_re.match(subdocname) or subdocname == 'self' or
+                                subdocname not in env.all_docs):
                             # don't mess with those
                             continue
 
