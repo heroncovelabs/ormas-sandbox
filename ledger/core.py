@@ -9,7 +9,9 @@ class Ledger:
         total = sum(c for a, c in self._entries if a == account)
         return Money(total)
     def allocate(self, total: Money, ratios):
-        parts = []
-        for r in ratios:
-            parts.append(Money(int(total.cents * r)))
-        return parts
+        ratio_sum = sum(ratios)
+        cents = [int(total.cents * r // ratio_sum) for r in ratios]
+        # Hand out the cents lost to rounding down, one per part, so the parts sum to the total.
+        for i in range(total.cents - sum(cents)):
+            cents[i] += 1
+        return [Money(c) for c in cents]
