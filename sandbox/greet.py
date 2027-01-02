@@ -1,2 +1,3 @@
 def greet(name: str) -> str:
-    return "hello"
+    cleaned = name.strip()
+    return f"Hello, {cleaned}."
